@@ -1,0 +1,5 @@
+Best Validation Accuracy: 77.78%
+Training Loss: 1.2607
+Training Accuracy: 65.68%
+Validation Loss: 0.8303
+Validation Accuracy: 76.94%
