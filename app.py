@@ -651,6 +651,9 @@ HAND_ABSENT_RESET = 5
 
 def build_hand_landmarker(detection_conf):
 
+    # MediaPipe has three separate thresholds - tying all of them to the
+    # one sidebar slider means lowering it actually helps on a weaker/
+    # darker camera, instead of only loosening one of three gates.
     options = mp_vision.HandLandmarkerOptions(
         base_options=BaseOptions(
             model_asset_path=HAND_LANDMARKER_MODEL_PATH
@@ -658,7 +661,8 @@ def build_hand_landmarker(detection_conf):
         running_mode=mp_vision.RunningMode.VIDEO,
         num_hands=2,
         min_hand_detection_confidence=detection_conf,
-        min_tracking_confidence=0.5
+        min_hand_presence_confidence=detection_conf,
+        min_tracking_confidence=detection_conf
     )
 
     return mp_vision.HandLandmarker.create_from_options(options)
@@ -670,6 +674,7 @@ class ASLVideoProcessor(VideoProcessorBase):
         self.start_time = time.monotonic()
         self.detection_conf = None
         self.hands_detector = None
+        self.last_timestamp_ms = -1
 
         # Letter-hold state: a sign only reaches the transcript once it has
         # been read the same way for SIGN_HOLD_AGREEMENT out of the last
@@ -691,21 +696,38 @@ class ASLVideoProcessor(VideoProcessorBase):
         # time, so rebuild it only when the slider actually changes.
         if detection_conf != self.detection_conf:
             self.detection_conf = detection_conf
+            if self.hands_detector is not None:
+                self.hands_detector.close()
             self.hands_detector = build_hand_landmarker(detection_conf)
 
-        timestamp_ms = int((time.monotonic() - self.start_time) * 1000)
+        # detect_for_video requires a strictly increasing timestamp. Two
+        # frames landing in the same millisecond (easy on a fast machine)
+        # would otherwise throw inside MediaPipe and freeze the feed, so
+        # clamp to always be at least 1ms past the last one we sent.
+        timestamp_ms = max(
+            int((time.monotonic() - self.start_time) * 1000),
+            self.last_timestamp_ms + 1
+        )
+        self.last_timestamp_ms = timestamp_ms
 
         classifier, classes, kind = shared_classifier.get()
 
-        output_image, predictions = process_frame(
-            self.hands_detector,
-            image_bgr,
-            timestamp_ms,
-            classifier,
-            classes,
-            kind=kind,
-            classification_conf=classification_conf
-        )
+        try:
+            output_image, predictions = process_frame(
+                self.hands_detector,
+                image_bgr,
+                timestamp_ms,
+                classifier,
+                classes,
+                kind=kind,
+                classification_conf=classification_conf
+            )
+        except Exception:
+            # One bad frame (model quirk, odd crop, etc.) shouldn't freeze
+            # the whole feed - show the raw frame and keep going instead
+            # of letting the exception kill this video track.
+            output_image = image_bgr
+            predictions = []
 
         self._update_transcript(predictions)
         shared_status.update(bool(predictions), self.progress_text)
@@ -787,10 +809,12 @@ st.sidebar.header("Detection settings")
 
 detection_conf = st.sidebar.slider(
     "Hand detection confidence (MediaPipe)",
-    min_value=0.1,
+    min_value=0.05,
     max_value=0.9,
     value=0.5,
-    step=0.05
+    step=0.05,
+    help="If the hand isn't being detected at all on this device/camera, "
+         "try lowering this."
 )
 
 classification_conf = st.sidebar.slider(
@@ -825,16 +849,19 @@ classifier_choice = st.sidebar.radio(
 )
 
 if classifier_choice.startswith("Landmark MLP"):
-    active_classifier, active_classes = load_landmark_model()
+    with st.spinner("Loading classifier..."):
+        active_classifier, active_classes = load_landmark_model()
     active_kind = "landmark"
 
 elif classifier_choice.startswith("Ultra-light"):
-    active_classifier = load_tinycnn()
+    with st.spinner("Loading classifier..."):
+        active_classifier = load_tinycnn()
     active_classes = TINYCNN_CLASSES
     active_kind = "tflite"
 
 elif classifier_choice.startswith("Heavy"):
-    active_classifier = load_signbridge()
+    with st.spinner("Downloading/loading SigLIP2 (~354MB, first time only)..."):
+        active_classifier = load_signbridge()
     active_classes = SIGNBRIDGE_CLASSES
     active_kind = "hf"
 
