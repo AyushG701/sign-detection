@@ -649,6 +649,18 @@ SIGN_HOLD_AGREEMENT = 6
 HAND_ABSENT_RESET = 5
 
 
+@st.cache_resource
+def get_rtc_configuration():
+    """A fresh RTCConfiguration object on every script rerun looks like a
+    "changed" config to streamlit-webrtc, which can trigger an unnecessary
+    WebRTC renegotiation - visible as the camera feed refreshing on every
+    click/slider move. Caching it keeps the same object across reruns."""
+
+    return RTCConfiguration(
+        {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+    )
+
+
 def build_hand_landmarker(detection_conf):
 
     # MediaPipe has three separate thresholds - tying all of them to the
@@ -905,9 +917,7 @@ with col_video:
     webrtc_ctx = webrtc_streamer(
         key="asl-detection",
         video_processor_factory=ASLVideoProcessor,
-        rtc_configuration=RTCConfiguration(
-            {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
-        ),
+        rtc_configuration=get_rtc_configuration(),
         media_stream_constraints={"video": True, "audio": False},
     )
 
