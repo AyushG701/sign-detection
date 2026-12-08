@@ -1,4 +1,6 @@
-archieve/
+archive/
 dataset/
 models/
 results/
+*.zip
+__pycache__/

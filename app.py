@@ -62,21 +62,27 @@ device = torch.device(
 # directly instead of needing manual buttons for every letter.
 CLASSIFIER_REPO = "Abuzaid01/asl-sign-language-classifier"
 
-classes = (
+RESNET_CLASSES = (
     [chr(i) for i in range(ord("A"), ord("Z") + 1)]
     + ["del", "nothing", "space"]
 )
 
-num_classes = len(classes)
+# Original small CNN architecture (0-9 + A-Z) - selectable in the sidebar
+# so a custom-trained .pt file matching this shape can be tried without
+# touching any code.
+CUSTOMCNN_CLASSES = (
+    [str(i) for i in range(10)]
+    + [chr(i) for i in range(ord("A"), ord("Z") + 1)]
+)
 
 
-# RESNET50 ASL CLASSIFIER ARCHITECTURE
-# (matches Abuzaid01/asl-sign-language-classifier's model.py exactly, since
-# its checkpoint is a plain torchvision ResNet50 state dict, not a
-# standard Hugging Face architecture)
+# CLASSIFIER ARCHITECTURES
 
 
 class ASLResNet(nn.Module):
+    """Matches Abuzaid01/asl-sign-language-classifier's model.py exactly,
+    since its checkpoint is a plain torchvision ResNet50 state dict, not a
+    standard Hugging Face architecture."""
 
     def __init__(self, num_classes):
         super(ASLResNet, self).__init__()
@@ -98,35 +104,86 @@ class ASLResNet(nn.Module):
         return self.model(x)
 
 
-# LOAD CLASSIFIER
+class CustomCNN(nn.Module):
+
+    def __init__(self, num_classes):
+        super(CustomCNN, self).__init__()
+
+        self.conv1 = nn.Conv2d(3, 32, kernel_size=3, padding=1)
+        self.bn1 = nn.BatchNorm2d(32)
+        self.pool1 = nn.MaxPool2d(2, 2)
+
+        self.conv2 = nn.Conv2d(32, 64, kernel_size=3, padding=1)
+        self.bn2 = nn.BatchNorm2d(64)
+        self.pool2 = nn.MaxPool2d(2, 2)
+
+        self.conv3 = nn.Conv2d(64, 128, kernel_size=3, padding=1)
+        self.bn3 = nn.BatchNorm2d(128)
+        self.pool3 = nn.MaxPool2d(2, 2)
+
+        self.conv4 = nn.Conv2d(128, 256, kernel_size=3, padding=1)
+        self.bn4 = nn.BatchNorm2d(256)
+
+        self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+
+        self.fc1 = nn.Linear(256, 128)
+        self.dropout1 = nn.Dropout(0.5)
+        self.fc2 = nn.Linear(128, num_classes)
+
+    def forward(self, x):
+
+        x = torch.relu(self.bn1(self.conv1(x)))
+        x = self.pool1(x)
+
+        x = torch.relu(self.bn2(self.conv2(x)))
+        x = self.pool2(x)
+
+        x = torch.relu(self.bn3(self.conv3(x)))
+        x = self.pool3(x)
+
+        x = torch.relu(self.bn4(self.conv4(x)))
+
+        x = self.global_pool(x)
+        x = torch.flatten(x, 1)
+
+        x = torch.relu(self.fc1(x))
+        x = self.dropout1(x)
+
+        return self.fc2(x)
+
+
+# LOAD CLASSIFIERS
 
 
 @st.cache_resource
-def load_cnn():
-
-    ensure_hand_landmarker_model()
+def load_resnet50():
 
     weights_path = hf_hub_download(
         CLASSIFIER_REPO,
         "pytorch_model.bin"
     )
 
-    cnn = ASLResNet(num_classes)
+    model = ASLResNet(len(RESNET_CLASSES))
+    model.load_state_dict(torch.load(weights_path, map_location=device))
+    model.to(device)
+    model.eval()
 
-    weights = torch.load(
-        weights_path,
-        map_location=device
+    return model
+
+
+@st.cache_resource
+def load_customcnn_from_bytes(file_bytes):
+
+    import io
+
+    model = CustomCNN(len(CUSTOMCNN_CLASSES))
+    model.load_state_dict(
+        torch.load(io.BytesIO(file_bytes), map_location=device)
     )
+    model.to(device)
+    model.eval()
 
-    cnn.load_state_dict(weights)
-
-    cnn.to(device)
-    cnn.eval()
-
-    return cnn
-
-
-cnn_model = load_cnn()
+    return model
 
 
 # CNN PREPROCESSING
@@ -157,7 +214,7 @@ transform = transforms.Compose([
 
 # CLASSIFY DETECTED HAND
 
-def classify_hand(hand_bgr):
+def classify_hand(hand_bgr, model, classes):
 
     # OpenCV BGR → RGB
     hand_rgb = cv2.cvtColor(
@@ -181,7 +238,7 @@ def classify_hand(hand_bgr):
     # Prediction
     with torch.no_grad():
 
-        output = cnn_model(
+        output = model(
             tensor
         )
 
@@ -235,7 +292,7 @@ def landmarks_to_box(hand_landmarks, width, height, padding=0.25):
 
 # DETECT HAND(S) AND CLASSIFY
 
-def process_frame(hands_detector, image_bgr, timestamp_ms, classification_conf=0.5):
+def process_frame(hands_detector, image_bgr, timestamp_ms, model, classes, classification_conf=0.5):
 
     height, width = image_bgr.shape[:2]
 
@@ -263,7 +320,7 @@ def process_frame(hands_detector, image_bgr, timestamp_ms, classification_conf=0
             continue
 
         # CNN classification
-        label, confidence = classify_hand(hand_crop)
+        label, confidence = classify_hand(hand_crop, model, classes)
 
         if label == "nothing" or confidence < classification_conf:
             label = "Uncertain"
@@ -323,6 +380,35 @@ if "shared_settings" not in st.session_state:
 shared_settings = st.session_state.shared_settings
 
 
+# SHARED CLASSIFIER
+# (which model + class list recv() uses; swapped from the sidebar without
+# touching any code)
+
+class SharedClassifier:
+
+    def __init__(self, model, classes):
+        self.lock = threading.Lock()
+        self.model = model
+        self.classes = classes
+
+    def update(self, model, classes):
+        with self.lock:
+            self.model = model
+            self.classes = classes
+
+    def get(self):
+        with self.lock:
+            return self.model, self.classes
+
+
+if "shared_classifier" not in st.session_state:
+    st.session_state.shared_classifier = SharedClassifier(
+        load_resnet50(), RESNET_CLASSES
+    )
+
+shared_classifier = st.session_state.shared_classifier
+
+
 # SHARED TRANSCRIPT
 # (built up letter-by-letter from stable signs, not individual sign images)
 
@@ -358,11 +444,18 @@ if "shared_transcript" not in st.session_state:
 
 shared_transcript = st.session_state.shared_transcript
 
-# How many consecutive frames a sign must hold (and how many of them must
-# agree) before a letter is "locked in" to the transcript. At a typical
-# webcam frame rate this is roughly half a second of a steady, held sign.
-SIGN_HOLD_FRAMES = 12
-SIGN_HOLD_AGREEMENT = 9
+# How many of the last SIGN_HOLD_FRAMES frames must agree before a letter
+# is "locked in" to the transcript. Using a majority rather than requiring
+# every single frame to agree means one flickered/low-confidence frame
+# (normal webcam noise) doesn't throw away all progress.
+SIGN_HOLD_FRAMES = 10
+SIGN_HOLD_AGREEMENT = 6
+
+# How many consecutive frames with no clear sign before the lock on the
+# last committed letter is released (so holding the same letter twice in
+# a row needs a brief pause, but a single missed frame doesn't count as
+# "hand left the frame").
+HAND_ABSENT_RESET = 5
 
 
 def build_hand_landmarker(detection_conf):
@@ -394,6 +487,8 @@ class ASLVideoProcessor(VideoProcessorBase):
         # holding one sign doesn't spam the transcript.
         self.buffer = deque(maxlen=SIGN_HOLD_FRAMES)
         self.locked_label = None
+        self.absent_streak = 0
+        self.progress_text = ""
 
     def recv(self, frame):
 
@@ -409,38 +504,58 @@ class ASLVideoProcessor(VideoProcessorBase):
 
         timestamp_ms = int((time.monotonic() - self.start_time) * 1000)
 
+        model, classes = shared_classifier.get()
+
         output_image, predictions = process_frame(
             self.hands_detector,
             image_bgr,
             timestamp_ms,
+            model,
+            classes,
             classification_conf=classification_conf
         )
 
         self._update_transcript(predictions)
 
+        cv2.putText(
+            output_image,
+            self.progress_text,
+            (10, output_image.shape[0] - 15),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 220, 255),
+            2
+        )
+
         return av.VideoFrame.from_ndarray(output_image, format="bgr24")
 
     def _update_transcript(self, predictions):
 
-        if not predictions:
-            # Hand left the frame: release the lock so the next sign
-            # (even if it's the same letter again) can be committed.
-            self.buffer.clear()
-            self.locked_label = None
-            return
-
-        label = predictions[0]["label"]
+        label = predictions[0]["label"] if predictions else None
 
         if label == "Uncertain":
-            self.buffer.clear()
+            label = None
+
+        if label is None:
+            self.absent_streak += 1
+            # A single missed/low-confidence frame is normal webcam noise
+            # and shouldn't wipe hold progress. Only release the lock on
+            # the last committed letter after a real, sustained gap.
+            if self.absent_streak >= HAND_ABSENT_RESET:
+                self.locked_label = None
+            self.buffer.append(None)
+        else:
+            self.absent_streak = 0
+            self.buffer.append(label)
+
+        seen = [l for l in self.buffer if l is not None]
+
+        if not seen:
+            self.progress_text = ""
             return
 
-        self.buffer.append(label)
-
-        if len(self.buffer) < SIGN_HOLD_FRAMES:
-            return
-
-        most_common, count = Counter(self.buffer).most_common(1)[0]
+        most_common, count = Counter(seen).most_common(1)[0]
+        self.progress_text = f"Holding '{most_common}': {count}/{SIGN_HOLD_AGREEMENT}"
 
         if count >= SIGN_HOLD_AGREEMENT and most_common != self.locked_label:
 
@@ -453,6 +568,7 @@ class ASLVideoProcessor(VideoProcessorBase):
 
             self.locked_label = most_common
             self.buffer.clear()
+            self.progress_text = f"Locked in: {most_common}"
 
 
 # STREAMLIT UI
@@ -494,6 +610,38 @@ classification_conf = st.sidebar.slider(
 )
 
 shared_settings.update(detection_conf, classification_conf)
+
+
+# CLASSIFIER CHOICE
+
+st.sidebar.header("Classifier")
+
+classifier_choice = st.sidebar.radio(
+    "Model",
+    ["Pretrained ResNet50 (default)", "Upload custom CNN (.pt)"]
+)
+
+if classifier_choice == "Upload custom CNN (.pt)":
+
+    uploaded_weights = st.sidebar.file_uploader(
+        "Custom CNN weights",
+        type=["pt", "pth"],
+        help="Must match the CustomCNN architecture (0-9 + A-Z, 36 classes)."
+    )
+
+    if uploaded_weights is not None:
+        active_model = load_customcnn_from_bytes(uploaded_weights.getvalue())
+        active_classes = CUSTOMCNN_CLASSES
+    else:
+        st.sidebar.warning("Upload a .pt file - using the default ResNet50 until then.")
+        active_model = load_resnet50()
+        active_classes = RESNET_CLASSES
+
+else:
+    active_model = load_resnet50()
+    active_classes = RESNET_CLASSES
+
+shared_classifier.update(active_model, active_classes)
 
 
 # LIVE WEBCAM
