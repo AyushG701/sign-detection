@@ -1,6 +1,7 @@
 archive/
 dataset/
-models/
+models/*
+!models/custom_cnn.pt
 results/
 *.zip
 __pycache__/

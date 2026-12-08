@@ -9,6 +9,8 @@ from collections import deque, Counter
 
 import streamlit as st
 import streamlit.components.v1 as components
+import joblib
+import numpy as np
 import torch
 import torch.nn as nn
 import torchvision.transforms as transforms
@@ -25,7 +27,6 @@ import av
 
 from PIL import Image
 
-import numpy as np
 import cv2
 
 HAND_LANDMARKER_MODEL_PATH = "models/hand_landmarker.task"
@@ -65,6 +66,24 @@ def ensure_tinycnn_model():
     os.makedirs(os.path.dirname(TINYCNN_MODEL_PATH), exist_ok=True)
 
     urllib.request.urlretrieve(TINYCNN_MODEL_URL, TINYCNN_MODEL_PATH)
+
+
+LANDMARK_MODEL_PATH = "models/asl_landmark_mlp.joblib"
+LANDMARK_MODEL_URL = (
+    "https://raw.githubusercontent.com/Muhammed-Shehab/asl-fingerspelling/"
+    "a59b20f9c88dfaf060724f8400f99836f75540ca/models/letter_model.joblib"
+)
+
+
+def ensure_landmark_model():
+    """Download the ~450KB landmark-geometry MLP classifier once."""
+
+    if os.path.exists(LANDMARK_MODEL_PATH):
+        return
+
+    os.makedirs(os.path.dirname(LANDMARK_MODEL_PATH), exist_ok=True)
+
+    urllib.request.urlretrieve(LANDMARK_MODEL_URL, LANDMARK_MODEL_PATH)
 
 # STREAMLIT CONFIGURATION
 
@@ -225,6 +244,22 @@ def load_customcnn_from_bytes(file_bytes):
     return model
 
 
+CUSTOMCNN_WEIGHTS_PATH = "models/custom_cnn.pt"
+
+
+@st.cache_resource
+def load_our_customcnn():
+
+    model = CustomCNN(len(CUSTOMCNN_CLASSES))
+    model.load_state_dict(
+        torch.load(CUSTOMCNN_WEIGHTS_PATH, map_location=device)
+    )
+    model.to(device)
+    model.eval()
+
+    return model
+
+
 @st.cache_resource
 def load_signbridge():
 
@@ -245,6 +280,18 @@ def load_tinycnn():
     interpreter.allocate_tensors()
 
     return interpreter
+
+
+@st.cache_resource
+def load_landmark_model():
+
+    ensure_landmark_model()
+
+    bundle = joblib.load(LANDMARK_MODEL_PATH)
+    model = bundle["model"]
+    classes = [str(c) for c in bundle["classes"]]
+
+    return model, classes
 
 
 # CNN PREPROCESSING
@@ -337,6 +384,33 @@ def _classify_tflite(hand_bgr, interpreter, classes):
     return classes[prediction.item()], confidence.item()
 
 
+# CLASSIFY FROM HAND GEOMETRY (no cropped image needed)
+# Same wrist-centered, scale-normalized landmark features used to train
+# Muhammed-Shehab/asl-fingerspelling's MLP - this looks at hand shape
+# instead of pixels, so background/lighting/skin tone don't matter.
+
+def classify_from_landmarks(hand_landmarks, model, classes):
+
+    pts = np.array(
+        [[lm.x, lm.y, lm.z] for lm in hand_landmarks],
+        dtype=np.float32
+    )
+    pts -= pts[0]
+
+    scale = np.max(np.linalg.norm(pts[:, :2], axis=1))
+
+    if scale < 1e-6:
+        return "Uncertain", 0.0
+
+    pts /= scale
+    features = pts.flatten().reshape(1, -1)
+
+    probabilities = model.predict_proba(features)[0]
+    prediction = int(np.argmax(probabilities))
+
+    return classes[prediction], float(probabilities[prediction])
+
+
 # HAND BOUNDING BOX FROM MEDIAPIPE LANDMARKS
 
 def landmarks_to_box(hand_landmarks, width, height, padding=0.25):
@@ -354,6 +428,16 @@ def landmarks_to_box(hand_landmarks, width, height, padding=0.25):
     x2 += box_w * padding
     y1 -= box_h * padding
     y2 += box_h * padding
+
+    # Force the box square (centered) before resizing to a square input
+    # later - otherwise a non-square crop gets stretched/squished, which
+    # distorts shape-sensitive signs (e.g. the curve in "C").
+    center_x = (x1 + x2) / 2
+    center_y = (y1 + y2) / 2
+    side = max(x2 - x1, y2 - y1) / 2
+
+    x1, x2 = center_x - side, center_x + side
+    y1, y2 = center_y - side, center_y + side
 
     x1 = max(0, int(x1))
     y1 = max(0, int(y1))
@@ -387,13 +471,18 @@ def process_frame(hands_detector, image_bgr, timestamp_ms, classifier, classes, 
             hand_landmarks, width, height
         )
 
-        hand_crop = output_image[y1:y2, x1:x2]
+        if kind == "landmark":
+            # No pixels needed - classifies directly from hand geometry.
+            label, confidence = classify_from_landmarks(
+                hand_landmarks, classifier, classes
+            )
+        else:
+            hand_crop = output_image[y1:y2, x1:x2]
 
-        if hand_crop.size == 0:
-            continue
+            if hand_crop.size == 0:
+                continue
 
-        # CNN classification
-        label, confidence = classify_hand(hand_crop, classifier, classes, kind=kind)
+            label, confidence = classify_hand(hand_crop, classifier, classes, kind=kind)
 
         if label == "nothing" or confidence < classification_conf:
             label = "Uncertain"
@@ -725,15 +814,21 @@ st.sidebar.header("Classifier")
 classifier_choice = st.sidebar.radio(
     "Model",
     [
+        "Landmark MLP (450KB, geometry-based - ignores background)",
         "Ultra-light - TinyCNN (92KB, fastest, letters only)",
         "Light - ResNet50 (~100MB, default)",
         "Heavy - SigLIP2 (~354MB, most accurate, needs a strong CPU/GPU)",
+        "Our Custom CNN (0-9 + A-Z, trained in notebooks/)",
         "Upload custom CNN (.pt)",
     ],
-    index=1
+    index=2
 )
 
-if classifier_choice.startswith("Ultra-light"):
+if classifier_choice.startswith("Landmark MLP"):
+    active_classifier, active_classes = load_landmark_model()
+    active_kind = "landmark"
+
+elif classifier_choice.startswith("Ultra-light"):
     active_classifier = load_tinycnn()
     active_classes = TINYCNN_CLASSES
     active_kind = "tflite"
@@ -742,6 +837,11 @@ elif classifier_choice.startswith("Heavy"):
     active_classifier = load_signbridge()
     active_classes = SIGNBRIDGE_CLASSES
     active_kind = "hf"
+
+elif classifier_choice.startswith("Our Custom CNN"):
+    active_classifier = load_our_customcnn()
+    active_classes = CUSTOMCNN_CLASSES
+    active_kind = "torch"
 
 elif classifier_choice == "Upload custom CNN (.pt)":
 
@@ -796,7 +896,7 @@ with col_transcript:
 
     transcript_placeholder = st.empty()
 
-    col_space, col_backspace, col_clear, col_speak = st.columns(4)
+    col_space, col_backspace, col_clear = st.columns(3)
 
     with col_space:
         if st.button("Add space"):
@@ -810,17 +910,9 @@ with col_transcript:
         if st.button("Clear"):
             shared_transcript.clear()
 
-    with col_speak:
-        if st.button("Speak"):
-            components.html(
-                f"""
-                <script>
-                const utterance = new SpeechSynthesisUtterance({json.dumps(shared_transcript.get())});
-                window.speechSynthesis.speak(utterance);
-                </script>
-                """,
-                height=0
-            )
+    speak_live = st.checkbox("🔊 Speak each letter as it's signed", value=False)
+
+    speak_component = st.empty()
 
 
 def render_transcript_card(text):
@@ -849,6 +941,9 @@ def render_status(hand_present, progress_text):
 if "session_start" not in st.session_state:
     st.session_state.session_start = time.time()
 
+if "spoken_length" not in st.session_state:
+    st.session_state.spoken_length = 0
+
 
 def render_stats(text):
 
@@ -859,6 +954,36 @@ def render_stats(text):
     words = len(text.split())
 
     return letters, words, f"{minutes:02d}:{seconds:02d}"
+
+
+def speak_new_letters(text):
+    """Speak only what's been added since the last check, so each sign
+    gets read out loud as soon as it locks in - not the whole transcript
+    repeated every time."""
+
+    spoken_length = st.session_state.spoken_length
+
+    if len(text) < spoken_length:
+        # Backspace/clear happened - just resync, nothing to speak.
+        st.session_state.spoken_length = len(text)
+        return
+
+    new_text = text[spoken_length:]
+    st.session_state.spoken_length = len(text)
+
+    if not new_text.strip():
+        return
+
+    with speak_component.container():
+        components.html(
+            f"""
+            <script>
+            const utterance = new SpeechSynthesisUtterance({json.dumps(new_text)});
+            window.speechSynthesis.speak(utterance);
+            </script>
+            """,
+            height=0
+        )
 
 
 def refresh_ui():
@@ -874,6 +999,13 @@ def refresh_ui():
     words_metric.metric("Words", words)
     time_metric.metric("Session", session_time)
     status_placeholder.markdown(render_status(hand_present, progress_text))
+
+    if speak_live:
+        speak_new_letters(text)
+    else:
+        # Keep in sync so toggling it back on doesn't dump everything
+        # signed while it was off all at once.
+        st.session_state.spoken_length = len(text)
 
 
 refresh_ui()
