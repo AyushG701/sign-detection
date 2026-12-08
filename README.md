@@ -45,3 +45,6 @@ docs/                Project write-up, report, reference image
 models/              Downloaded/local model weights (gitignored)
 results/             Training metrics from notebooks (gitignored)
 ```
+
+---
+Built with some help from GitHub Copilot.
