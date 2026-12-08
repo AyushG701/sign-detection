@@ -1,11 +1,14 @@
 
 import os
 import time
+import json
+import html
 import threading
 import urllib.request
 from collections import deque, Counter
 
 import streamlit as st
+import streamlit.components.v1 as components
 import torch
 import torch.nn as nn
 import torchvision.transforms as transforms
@@ -516,6 +519,33 @@ if "shared_transcript" not in st.session_state:
 
 shared_transcript = st.session_state.shared_transcript
 
+
+# SHARED STATUS
+# (live "is a hand visible right now" + hold progress, for the badge in
+# the UI - separate from the transcript itself)
+
+class SharedStatus:
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.hand_present = False
+        self.progress_text = ""
+
+    def update(self, hand_present, progress_text):
+        with self.lock:
+            self.hand_present = hand_present
+            self.progress_text = progress_text
+
+    def get(self):
+        with self.lock:
+            return self.hand_present, self.progress_text
+
+
+if "shared_status" not in st.session_state:
+    st.session_state.shared_status = SharedStatus()
+
+shared_status = st.session_state.shared_status
+
 # How many of the last SIGN_HOLD_FRAMES frames must agree before a letter
 # is "locked in" to the transcript. Using a majority rather than requiring
 # every single frame to agree means one flickered/low-confidence frame
@@ -589,6 +619,7 @@ class ASLVideoProcessor(VideoProcessorBase):
         )
 
         self._update_transcript(predictions)
+        shared_status.update(bool(predictions), self.progress_text)
 
         cv2.putText(
             output_image,
@@ -652,13 +683,13 @@ st.title(
 
 st.write(
     "Live webcam feed. MediaPipe Hands detects the hand in real time, "
-    "a pretrained ResNet50 classifier reads the fingerspelled letter, "
-    "and each sign is held briefly before it's added to the transcript "
-    "below — so you spell out whole words, not just single signs. "
-    "Hold the 'space' sign to add a space, or 'del' to erase the last "
-    "letter. Letters A-Z only; digits 0-9 aren't supported by this "
-    "classifier."
+    "the chosen classifier reads the fingerspelled letter, and each sign "
+    "is held briefly before it's added to the transcript — so you spell "
+    "out whole words, not just single signs."
 )
+
+with st.expander("Don't know a sign? Click here"):
+    st.image("docs/ASL signs.png", use_container_width=True)
 
 
 # SIDEBAR CONTROLS
@@ -737,50 +768,120 @@ else:
 shared_classifier.update(active_classifier, active_classes, active_kind)
 
 
-# LIVE WEBCAM
+# MAIN LAYOUT: webcam on the left, transcript + stats on the right
 
-st.header("Live Webcam")
+col_video, col_transcript = st.columns([3, 2])
 
-webrtc_ctx = webrtc_streamer(
-    key="asl-detection",
-    video_processor_factory=ASLVideoProcessor,
-    rtc_configuration=RTCConfiguration(
-        {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
-    ),
-    media_stream_constraints={"video": True, "audio": False},
-)
+with col_video:
+    st.header("Live Webcam")
+
+    webrtc_ctx = webrtc_streamer(
+        key="asl-detection",
+        video_processor_factory=ASLVideoProcessor,
+        rtc_configuration=RTCConfiguration(
+            {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+        ),
+        media_stream_constraints={"video": True, "audio": False},
+    )
+
+    status_placeholder = st.empty()
+
+with col_transcript:
+    st.header("Transcript")
+
+    stat_cols = st.columns(3)
+    letters_metric = stat_cols[0].empty()
+    words_metric = stat_cols[1].empty()
+    time_metric = stat_cols[2].empty()
+
+    transcript_placeholder = st.empty()
+
+    col_space, col_backspace, col_clear, col_speak = st.columns(4)
+
+    with col_space:
+        if st.button("Add space"):
+            shared_transcript.add_space()
+
+    with col_backspace:
+        if st.button("Backspace"):
+            shared_transcript.backspace()
+
+    with col_clear:
+        if st.button("Clear"):
+            shared_transcript.clear()
+
+    with col_speak:
+        if st.button("Speak"):
+            components.html(
+                f"""
+                <script>
+                const utterance = new SpeechSynthesisUtterance({json.dumps(shared_transcript.get())});
+                window.speechSynthesis.speak(utterance);
+                </script>
+                """,
+                height=0
+            )
 
 
-# TRANSCRIPT
+def render_transcript_card(text):
 
-st.header("Transcript")
+    safe_text = html.escape(text) if text else (
+        "<span style='opacity:0.5'>Nothing signed yet…</span>"
+    )
 
-transcript_placeholder = st.empty()
+    return f"""
+    <div style="background:#1e293b;border:1px solid #334155;border-radius:12px;
+                padding:24px;min-height:120px;font-family:'Courier New',monospace;
+                font-size:28px;color:#e2e8f0;letter-spacing:1px;word-wrap:break-word;">
+        {safe_text}
+    </div>
+    """
 
-col_space, col_backspace, col_clear = st.columns(3)
 
-with col_space:
-    if st.button("Add space"):
-        shared_transcript.add_space()
+def render_status(hand_present, progress_text):
 
-with col_backspace:
-    if st.button("Backspace"):
-        shared_transcript.backspace()
+    if hand_present:
+        return f"🟢 {progress_text or 'Hand detected'}"
 
-with col_clear:
-    if st.button("Clear"):
-        shared_transcript.clear()
+    return "⚪ No hand detected"
 
-transcript_placeholder.markdown(
-    f"## {shared_transcript.get() or '_(nothing signed yet)_'}"
-)
 
-# Keep the transcript live while the stream is running: webrtc_streamer
-# processes frames on its own background thread, so the main script needs
-# to keep polling the shared transcript and redraw it.
+if "session_start" not in st.session_state:
+    st.session_state.session_start = time.time()
+
+
+def render_stats(text):
+
+    elapsed = int(time.time() - st.session_state.session_start)
+    minutes, seconds = divmod(elapsed, 60)
+
+    letters = sum(1 for c in text if c != " ")
+    words = len(text.split())
+
+    return letters, words, f"{minutes:02d}:{seconds:02d}"
+
+
+def refresh_ui():
+
+    text = shared_transcript.get()
+    hand_present, progress_text = shared_status.get()
+    letters, words, session_time = render_stats(text)
+
+    transcript_placeholder.markdown(
+        render_transcript_card(text), unsafe_allow_html=True
+    )
+    letters_metric.metric("Letters", letters)
+    words_metric.metric("Words", words)
+    time_metric.metric("Session", session_time)
+    status_placeholder.markdown(render_status(hand_present, progress_text))
+
+
+refresh_ui()
+
+# Keep the UI live while the stream is running: webrtc_streamer processes
+# frames on its own background thread, so the main script needs to keep
+# polling the shared state and redraw it.
 if webrtc_ctx.state.playing:
     while webrtc_ctx.state.playing:
-        transcript_placeholder.markdown(
-            f"## {shared_transcript.get() or '_(nothing signed yet)_'}"
-        )
+        refresh_ui()
         time.sleep(0.3)
