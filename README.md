@@ -19,11 +19,20 @@ Model weights (hand detector + classifier) download automatically on first run.
 ## How it works
 
 1. **Detect** - MediaPipe Hands finds the hand in each webcam frame.
-2. **Classify** - A pretrained ResNet50 ([Abuzaid01/asl-sign-language-classifier](https://huggingface.co/Abuzaid01/asl-sign-language-classifier)) reads the letter from the cropped hand.
-3. **Hold to lock** - A sign must stay steady for ~0.5s before it's added to the transcript, so it reads whole words, not flickering single frames.
-4. **Transcript** - Committed letters build up on screen. Hold the `space` sign for a space, `del` to erase, or use the buttons.
+2. **Classify** - the chosen model (sidebar) reads the letter from the cropped hand.
+3. **Hold to lock** - a sign must stay steady for ~0.5s before it's added to the transcript, so it reads whole words, not flickering single frames.
+4. **Transcript** - committed letters build up on screen. Hold the `space` sign for a space, `del` to erase, or use the buttons.
 
-Digits (0-9) aren't supported by the current classifier - letters only.
+## Classifier options (sidebar)
+
+| Option | Size | Speed | Notes |
+|---|---|---|---|
+| Ultra-light - TinyCNN | 92KB | fastest | letters only, weakest to new hands/lighting |
+| Light - ResNet50 (default) | ~100MB | fast | letters + space/del |
+| Heavy - SigLIP2 | ~354MB | slow on CPU | most accurate, needs a strong CPU/GPU |
+| Upload custom CNN (.pt) | - | - | your own weights, must match `CustomCNN` in `app.py` |
+
+Digits (0-9) aren't supported by any of the built-in classifiers - letters only.
 
 ## Folder structure
 

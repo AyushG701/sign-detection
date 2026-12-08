@@ -11,6 +11,8 @@ import torch.nn as nn
 import torchvision.transforms as transforms
 from torchvision import models as tv_models
 from huggingface_hub import hf_hub_download
+from transformers import AutoImageProcessor, AutoModelForImageClassification
+from ai_edge_litert.interpreter import Interpreter
 
 import mediapipe as mp
 from mediapipe.tasks.python import vision as mp_vision
@@ -43,6 +45,24 @@ def ensure_hand_landmarker_model():
         HAND_LANDMARKER_MODEL_PATH
     )
 
+
+TINYCNN_MODEL_PATH = "models/asl_tinycnn_int8.tflite"
+TINYCNN_MODEL_URL = (
+    "https://huggingface.co/satvik4577/asl-alphabet-tinycnn-int8/"
+    "resolve/main/asl_int8.tflite"
+)
+
+
+def ensure_tinycnn_model():
+    """Download the tiny (92KB) int8 TFLite ASL classifier once."""
+
+    if os.path.exists(TINYCNN_MODEL_PATH):
+        return
+
+    os.makedirs(os.path.dirname(TINYCNN_MODEL_PATH), exist_ok=True)
+
+    urllib.request.urlretrieve(TINYCNN_MODEL_URL, TINYCNN_MODEL_PATH)
+
 # STREAMLIT CONFIGURATION
 
 st.set_page_config(
@@ -73,6 +93,22 @@ RESNET_CLASSES = (
 CUSTOMCNN_CLASSES = (
     [str(i) for i in range(10)]
     + [chr(i) for i in range(ord("A"), ord("Z") + 1)]
+)
+
+# Heavier, more accurate option: SigLIP2-base fine-tuned on several
+# combined ASL alphabet datasets. ~354MB, noticeably slower on CPU
+# (measured ~4-5 fps here) - needs a reasonably strong CPU or a GPU.
+SIGNBRIDGE_REPO = "Npcalvin/sign-bridge-model"
+SIGNBRIDGE_BASE_PROCESSOR = "google/siglip2-base-patch16-224"
+SIGNBRIDGE_CLASSES = [chr(i) for i in range(ord("A"), ord("Z") + 1)]
+
+# Tiny, fastest option: int8-quantized TFLite model, 92KB, ~0.2ms/frame.
+# Letters only (no space/del), and trained on a single-signer dataset so
+# it's more likely to misread an unfamiliar hand/lighting - good for a
+# weak laptop, not necessarily the most accurate.
+TINYCNN_CLASSES = (
+    [chr(i) for i in range(ord("A"), ord("Z") + 1)]
+    + ["nothing"]
 )
 
 
@@ -186,6 +222,28 @@ def load_customcnn_from_bytes(file_bytes):
     return model
 
 
+@st.cache_resource
+def load_signbridge():
+
+    processor = AutoImageProcessor.from_pretrained(SIGNBRIDGE_BASE_PROCESSOR)
+    model = AutoModelForImageClassification.from_pretrained(SIGNBRIDGE_REPO)
+    model.to(device)
+    model.eval()
+
+    return model, processor
+
+
+@st.cache_resource
+def load_tinycnn():
+
+    ensure_tinycnn_model()
+
+    interpreter = Interpreter(model_path=TINYCNN_MODEL_PATH)
+    interpreter.allocate_tensors()
+
+    return interpreter
+
+
 # CNN PREPROCESSING
 
 
@@ -213,55 +271,67 @@ transform = transforms.Compose([
 
 
 # CLASSIFY DETECTED HAND
+# Three classifier "kinds" with different inference code:
+#   "torch"  - our own nn.Module (ASLResNet / CustomCNN)
+#   "hf"     - a Hugging Face transformers model + its own processor
+#   "tflite" - the quantized int8 TFLite model
 
-def classify_hand(hand_bgr, model, classes):
+def classify_hand(hand_bgr, classifier, classes, kind="torch"):
 
-    # OpenCV BGR → RGB
-    hand_rgb = cv2.cvtColor(
-        hand_bgr,
-        cv2.COLOR_BGR2RGB
-    )
+    if kind == "tflite":
+        return _classify_tflite(hand_bgr, classifier, classes)
 
-    # Convert to PIL
-    hand_pil = Image.fromarray(
-        hand_rgb
-    )
+    # Both "torch" and "hf" start from the same RGB PIL crop
+    hand_rgb = cv2.cvtColor(hand_bgr, cv2.COLOR_BGR2RGB)
+    hand_pil = Image.fromarray(hand_rgb)
 
-    # Preprocess
-    tensor = transform(
-        hand_pil
-    )
+    if kind == "hf":
+        model, processor = classifier
+        inputs = processor(images=hand_pil, return_tensors="pt")
 
-    tensor = tensor.unsqueeze(0)
-    tensor = tensor.to(device)
+        with torch.no_grad():
+            logits = model(**inputs).logits
 
-    # Prediction
-    with torch.no_grad():
+    else:
+        model = classifier
+        tensor = transform(hand_pil).unsqueeze(0).to(device)
 
-        output = model(
-            tensor
-        )
+        with torch.no_grad():
+            logits = model(tensor)
 
-        probabilities = torch.softmax(
-            output,
-            dim=1
-        )
+    probabilities = torch.softmax(logits, dim=1)
+    confidence, prediction = torch.max(probabilities, dim=1)
 
-        confidence, prediction = torch.max(
-            probabilities,
-            dim=1
-        )
-
-    predicted_class = classes[
-        prediction.item()
-    ]
-
+    predicted_class = classes[prediction.item()]
     confidence = confidence.item()
 
-    return (
-        predicted_class,
-        confidence
-    )
+    return predicted_class, confidence
+
+
+def _classify_tflite(hand_bgr, interpreter, classes):
+
+    input_details = interpreter.get_input_details()[0]
+    output_details = interpreter.get_output_details()[0]
+
+    hand_gray = cv2.cvtColor(hand_bgr, cv2.COLOR_BGR2GRAY)
+    hand_resized = cv2.resize(hand_gray, (64, 64))
+
+    in_scale, in_zero_point = input_details["quantization"]
+    normalized = hand_resized.astype(np.float32) / 255.0
+    quantized = np.round(normalized / in_scale + in_zero_point).astype(np.int8)
+    quantized = quantized.reshape(1, 64, 64, 1)
+
+    interpreter.set_tensor(input_details["index"], quantized)
+    interpreter.invoke()
+
+    raw_output = interpreter.get_tensor(output_details["index"])[0]
+    out_scale, out_zero_point = output_details["quantization"]
+    logits = (raw_output.astype(np.float32) - out_zero_point) * out_scale
+
+    probabilities = torch.softmax(torch.from_numpy(logits), dim=0)
+    confidence, prediction = torch.max(probabilities, dim=0)
+
+    return classes[prediction.item()], confidence.item()
 
 
 # HAND BOUNDING BOX FROM MEDIAPIPE LANDMARKS
@@ -292,7 +362,7 @@ def landmarks_to_box(hand_landmarks, width, height, padding=0.25):
 
 # DETECT HAND(S) AND CLASSIFY
 
-def process_frame(hands_detector, image_bgr, timestamp_ms, model, classes, classification_conf=0.5):
+def process_frame(hands_detector, image_bgr, timestamp_ms, classifier, classes, kind="torch", classification_conf=0.5):
 
     height, width = image_bgr.shape[:2]
 
@@ -320,7 +390,7 @@ def process_frame(hands_detector, image_bgr, timestamp_ms, model, classes, class
             continue
 
         # CNN classification
-        label, confidence = classify_hand(hand_crop, model, classes)
+        label, confidence = classify_hand(hand_crop, classifier, classes, kind=kind)
 
         if label == "nothing" or confidence < classification_conf:
             label = "Uncertain"
@@ -386,24 +456,26 @@ shared_settings = st.session_state.shared_settings
 
 class SharedClassifier:
 
-    def __init__(self, model, classes):
+    def __init__(self, classifier, classes, kind):
         self.lock = threading.Lock()
-        self.model = model
+        self.classifier = classifier
         self.classes = classes
+        self.kind = kind
 
-    def update(self, model, classes):
+    def update(self, classifier, classes, kind):
         with self.lock:
-            self.model = model
+            self.classifier = classifier
             self.classes = classes
+            self.kind = kind
 
     def get(self):
         with self.lock:
-            return self.model, self.classes
+            return self.classifier, self.classes, self.kind
 
 
 if "shared_classifier" not in st.session_state:
     st.session_state.shared_classifier = SharedClassifier(
-        load_resnet50(), RESNET_CLASSES
+        load_resnet50(), RESNET_CLASSES, "torch"
     )
 
 shared_classifier = st.session_state.shared_classifier
@@ -504,14 +576,15 @@ class ASLVideoProcessor(VideoProcessorBase):
 
         timestamp_ms = int((time.monotonic() - self.start_time) * 1000)
 
-        model, classes = shared_classifier.get()
+        classifier, classes, kind = shared_classifier.get()
 
         output_image, predictions = process_frame(
             self.hands_detector,
             image_bgr,
             timestamp_ms,
-            model,
+            classifier,
             classes,
+            kind=kind,
             classification_conf=classification_conf
         )
 
@@ -613,15 +686,33 @@ shared_settings.update(detection_conf, classification_conf)
 
 
 # CLASSIFIER CHOICE
+# Pick based on what the machine running this can handle - heavier
+# models are more accurate but need more CPU/RAM.
 
 st.sidebar.header("Classifier")
 
 classifier_choice = st.sidebar.radio(
     "Model",
-    ["Pretrained ResNet50 (default)", "Upload custom CNN (.pt)"]
+    [
+        "Ultra-light - TinyCNN (92KB, fastest, letters only)",
+        "Light - ResNet50 (~100MB, default)",
+        "Heavy - SigLIP2 (~354MB, most accurate, needs a strong CPU/GPU)",
+        "Upload custom CNN (.pt)",
+    ],
+    index=1
 )
 
-if classifier_choice == "Upload custom CNN (.pt)":
+if classifier_choice.startswith("Ultra-light"):
+    active_classifier = load_tinycnn()
+    active_classes = TINYCNN_CLASSES
+    active_kind = "tflite"
+
+elif classifier_choice.startswith("Heavy"):
+    active_classifier = load_signbridge()
+    active_classes = SIGNBRIDGE_CLASSES
+    active_kind = "hf"
+
+elif classifier_choice == "Upload custom CNN (.pt)":
 
     uploaded_weights = st.sidebar.file_uploader(
         "Custom CNN weights",
@@ -630,18 +721,20 @@ if classifier_choice == "Upload custom CNN (.pt)":
     )
 
     if uploaded_weights is not None:
-        active_model = load_customcnn_from_bytes(uploaded_weights.getvalue())
+        active_classifier = load_customcnn_from_bytes(uploaded_weights.getvalue())
         active_classes = CUSTOMCNN_CLASSES
     else:
         st.sidebar.warning("Upload a .pt file - using the default ResNet50 until then.")
-        active_model = load_resnet50()
+        active_classifier = load_resnet50()
         active_classes = RESNET_CLASSES
+    active_kind = "torch"
 
 else:
-    active_model = load_resnet50()
+    active_classifier = load_resnet50()
     active_classes = RESNET_CLASSES
+    active_kind = "torch"
 
-shared_classifier.update(active_model, active_classes)
+shared_classifier.update(active_classifier, active_classes, active_kind)
 
 
 # LIVE WEBCAM
